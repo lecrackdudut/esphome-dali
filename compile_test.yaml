@@ -1,0 +1,28 @@
+esphome:
+  name: dali_compile_test
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: arduino
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+logger:
+
+dali:
+  id: dali_bus
+  tx_pin: 1
+  rx_pin: 2
+  discovery: true
+  debug: true
+  commissioning: true
+
+# Optional manual light (uses one compile-time slot):
+# light:
+#   - platform: dali
+#     name: "Test Light"
+#     address: 0
