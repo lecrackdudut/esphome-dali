@@ -1,11 +1,19 @@
 #pragma once
 
+#include "esphome/core/defines.h"
 #include "esphome/core/component.h"
 #include "esphome/core/gpio.h"
+#include "esphome/core/optional.h"
 #include "esphome/components/light/light_state.h"
+#include <string>
 #include <vector>
 #include "dali.h"
 #include "dali_phy.h"
+#include "dali_state.h"
+
+#ifdef USE_DALI_API_ACTIONS
+#include "esphome/components/api/custom_api_device.h"
+#endif
 
 #ifdef USE_DALI_DEBUG
 #include "dali_debug.h"
@@ -24,7 +32,13 @@ enum class DaliInitMode {
     InitializeAll
 };
 
-class DaliBusComponent : public esphome::Component, public ::DaliPort {
+enum class DaliStepDirection : uint8_t { UP, DOWN };
+
+class DaliBusComponent : public esphome::Component, public ::DaliPort
+#ifdef USE_DALI_API_ACTIONS
+    , public esphome::api::CustomAPIDevice
+#endif
+{
 public:
     DaliBusComponent()
         : esphome::Component { }
@@ -74,6 +88,57 @@ public:
     uint8_t send_query_commissioning(short_addr_t addr, DaliCommand command, uint8_t *out_data);
 #endif
 
+
+    // ------------------------------------------------------------------
+    // Bus state model: the ESP is the source of truth, HA mirrors it.
+    // ------------------------------------------------------------------
+
+    DaliDeviceState &device(short_addr_t addr) { return m_devices[addr & ADDR_SHORT_MAX]; }
+    const DaliDeviceState &device(short_addr_t addr) const { return m_devices[addr & ADDR_SHORT_MAX]; }
+
+    /// Entities mirroring the model register here; they are told after every change.
+    void add_listener(DaliStateListener *listener) { m_listeners.push_back(listener); }
+
+    /// Make an entity addressable by the HA actions (matched on its object_id hash).
+    void register_target(light::LightState *state, short_addr_t addr);
+
+    /// Send one DAPC to a short / group / broadcast address and update the model.
+    /// The frame is skipped when every targeted device is already at that level,
+    /// unless `force` (e.g. a pending colour temperature needs activating).
+    void apply_level(short_addr_t target, uint8_t level, bool force = false);
+
+    /// Send a native UP/DOWN. UP on an off device becomes ON AND STEP UP.
+    /// The resulting levels are read back once the bus has settled.
+    void step(short_addr_t target, DaliStepDirection direction);
+
+    /// Mark targeted devices as uncertain; they are read back after `delay_ms`.
+    void request_readback(short_addr_t target, uint32_t delay_ms = 0);
+
+    /// Aggregate of the targeted devices as an entity should display it:
+    /// off when all are off, else the mean level of those on. Empty when unknown.
+    optional<uint8_t> aggregate_level(short_addr_t target) const;
+
+    /// Commissioning changed group membership out of band: keep the model in sync.
+    void on_groups_changed(short_addr_t addr, uint16_t groups);
+
+    // Configuration (from codegen)
+    void set_default_config(uint8_t fade_time, uint8_t fade_rate, uint8_t dimming_curve) {
+        m_default_config = {fade_time, fade_rate, dimming_curve};
+    }
+    /// Values from a `dali: groups:` entry, applied to one member.
+    void set_group_member_config(short_addr_t addr, uint8_t fade_time, uint8_t fade_rate, uint8_t dimming_curve);
+    /// Values from a `light: platform: dali` entry (highest priority).
+    void set_light_config(short_addr_t addr, uint8_t fade_time, uint8_t fade_rate, uint8_t dimming_curve);
+    /// Declare membership (see manage_groups).
+    void add_group_member(uint8_t group, short_addr_t addr);
+    /// YAML is authoritative for group membership: undeclared memberships are removed at boot.
+    void manage_groups() { m_manage_groups = true; }
+
+    /// Send a query and return the PHY status; `out` receives the reply byte.
+    uint8_t query_raw(short_addr_t addr, uint8_t command, uint8_t *out);
+    /// Device-type extended query (ENABLE DEVICE TYPE + query).
+    uint8_t query_extended_raw(short_addr_t addr, DaliDeviceType type, uint8_t command, uint8_t *out);
+
     // NOTE: Must have a higher priority number than the components that depend on this.
     // ie, this must be initialized first.
     float get_setup_priority() const override { return esphome::setup_priority::HARDWARE; }
@@ -111,6 +176,20 @@ public: // DaliPort
     uint8_t receiveBackwardFrame(unsigned long timeout_ms = 100) override;
 
 private:
+    void discover_devices_();
+    void scan_devices_();
+    void provision_devices_();
+    void readback_dirty_();
+    void notify_listeners_();
+    DaliDeviceConfig effective_config_(short_addr_t addr) const;
+    bool is_known_addr_(short_addr_t addr) const;
+
+#ifdef USE_DALI_API_ACTIONS
+    void on_api_up_(std::string target);
+    void on_api_down_(std::string target);
+    bool resolve_target_(const std::string &target, short_addr_t &out) const;
+#endif
+
     void init_phy();
     void start_phy_timer();
     void stop_phy_timer();
@@ -137,6 +216,22 @@ private:
     uint8_t m_discovery_devices_found{0};
     uint8_t m_discovery_lights_created{0};
     bool m_discovery_compare_ok{false};
+
+    // State model
+    DaliDeviceState m_devices[ADDR_SHORT_MAX + 1];
+    std::vector<DaliStateListener *> m_listeners;
+    struct Target { uint32_t object_id_hash; short_addr_t addr; };
+    std::vector<Target> m_targets;
+    uint32_t m_readback_at{0};
+    bool m_readback_pending{false};
+    bool m_readback_changed{false};
+
+    // Configuration
+    DaliDeviceConfig m_default_config;
+    DaliDeviceConfig m_group_config[ADDR_SHORT_MAX + 1];
+    DaliDeviceConfig m_light_config[ADDR_SHORT_MAX + 1];
+    uint16_t m_desired_groups[ADDR_SHORT_MAX + 1] = {0};
+    bool m_manage_groups{false};
 
     // Dynamic lights created during discovery are not in ESPHome's looping_components_
     // (that list is fixed at compile time). We drive their loop() manually.

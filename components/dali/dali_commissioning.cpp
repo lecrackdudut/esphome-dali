@@ -213,10 +213,14 @@ void DaliCommissioningHub::run_action(DaliCommissioningAction action) {
   switch (action) {
     case DaliCommissioningAction::ADD_TO_GROUP:
       dali.scene.addToGroup(addr, group);
+      if (addr <= ADDR_SHORT_MAX)
+        this->bus_->on_groups_changed(addr, this->bus_->device(addr).groups | (1u << group));
       DALI_LOGI("Commissioning ADD_TO_GROUP %u @%u", group, addr);
       break;
     case DaliCommissioningAction::REMOVE_FROM_GROUP:
       dali.scene.removeFromGroup(addr, group);
+      if (addr <= ADDR_SHORT_MAX)
+        this->bus_->on_groups_changed(addr, this->bus_->device(addr).groups & ~(1u << group));
       DALI_LOGI("Commissioning REMOVE_FROM_GROUP %u @%u", group, addr);
       break;
     case DaliCommissioningAction::QUERY_GROUPS: {

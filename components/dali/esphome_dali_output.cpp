@@ -29,6 +29,6 @@ void DaliOutput::write_state(float state) {
         level = 0;
     }
 
-    // Broadcast the frame to the DALI bus
-    bus->dali.lamp.setBrightness(ADDR_BROADCAST, level);
+    // Broadcast through the state model so every mirrored entity follows
+    bus->apply_level(ADDR_BROADCAST, level);
 }

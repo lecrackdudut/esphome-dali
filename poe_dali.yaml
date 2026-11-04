@@ -57,16 +57,9 @@ logger:
 #   cold_white_color_temperature: 4000K
 #   warm_white_color_temperature: 2700K
 
-#   # Set the brightness curve on the device
-#   #brightness_curve: LOGARITHMIC # (default)
-
 #   # Force a specific color mode, irrespective of what the device claims.
 #   # NOTE: ESPHome doesn't support XY coords
 #   color_mode: ON_OFF # (default: auto detect)
-
-#   # Update the fade time/rate on the device
-#   #fade_time: 1s  # ['500ms', '707ms', '1.0s', '1.4s', '2.0s', '2.8s', '4.0s', '5.7s', '8.0s', '11.3s', '16.0s', '22.6s', '32.0s', '45.3s', '1.1m', '1.5m']
-#   #fade_rate: 7   # [357796, 253000, 178898, 126500, 89449, 63250, 44724, 31625, 22362, 15812, 11181, 7906, 5590, 3953, 2795]
 
 
 dali:
@@ -75,3 +68,14 @@ dali:
   rx_pin: 33
   discovery: true  # If set, dali_light components will automatically be created from devices found on the bus
   initialize_addresses: true  # If set, unassigned devices will be automatically assigned an address
+
+  # Ballast settings, written at boot only when they differ (can also be set per group / per light)
+  #fade_time: 1s               # 0, 707ms, 1s, 1.4s, 2s, 2.8s, 4s, 5.7s, 8s, 11.3s, 16s, 22.6s, 32s, 45.3s, 1.1m, 1.5m
+  #fade_rate: 7                # 1..15, used by dali_up / dali_down
+  #dimming_curve: LOGARITHMIC  # LOGARITHMIC | LINEAR (DT6)
+
+  # DALI groups: one light entity per group, membership programmed at boot (YAML is authoritative)
+  #groups:
+  #  - group: 0
+  #    name: "Living room"
+  #    members: [0, 1, 2]

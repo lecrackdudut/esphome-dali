@@ -1,4 +1,3 @@
-
 #include <esphome.h>
 #include <esp_task_wdt.h>
 #include "esphome_dali_light.h"
@@ -11,133 +10,51 @@ using namespace esphome::light;
 
 static const char *const TAG = "dali.light";
 
-#define DALI_MAX_BRIGHTNESS_F (254.0f)
-
-// File-static instance pointer for the set_initial_state trampoline.
-// Safe because ESPHome setup is single-threaded: each LightState::setup()
-// calls setup_state() then invokes the callback in the same frame.
-static DaliLight* s_setup_instance = nullptr;
-
-void DaliLight::initial_state_trampoline(LightStateRTCState &s) {
-    if (s_setup_instance) {
-        if (s_setup_instance->initial_has_brightness_) {
-            s.brightness = s_setup_instance->initial_brightness_;
-        }
-        if (s_setup_instance->initial_has_color_temp_) {
-            s.color_temp = s_setup_instance->initial_color_temp_;
-        }
-    }
-}
-
 void dali::DaliLight::setup_state(light::LightState *state) {
+    this->state_ = state;
+    bus->add_listener(this);
+    bus->register_target(state, this->address_);
+
+    if (!this->is_device_()) {
+        // Group / broadcast: the state is the aggregate of the tracked members.
+        return;
+    }
+    if (!bus->device(this->address_).present) {
+        ESP_LOGW(TAG, "DALI device at addr %.2x not found!", this->address_);
+        return;
+    }
+
     esp_task_wdt_reset();
 
-    // Initialization code for DaliLight
-
-    // Exclude broadcast and group addresses
-    if ((this->address_ != ADDR_BROADCAST) && ((this->address_ & ADDR_GROUP_MASK) == 0)) {
-        ESP_LOGD(TAG, "Querying DALI device capabilities...");
-        if (bus->dali.isDevicePresent(address_)) {
-            ESP_LOGD(TAG, "DALI[%.2x] Is Present", address_);
-
-            this->dali_level_min_ = bus->dali.lamp.getMinLevel(address_);
-            this->dali_level_max_ = bus->dali.lamp.getMaxLevel(address_);
-            this->dali_level_range_ = (float)(dali_level_max_ - this->dali_level_min_ + 1);
-            ESP_LOGD(TAG, "Reported min:%d max:%d", this->dali_level_min_, this->dali_level_max_);
-
-            // NOTE: Some DALI controllers report their device type is LED(6) even though they do also support color temperature,
-            // so let's explicitly check if they respond to this:
-            this->tc_supported_ = bus->dali.color.isTcCapable(address_);
-            if (tc_supported_) {
-                ESP_LOGD(TAG, "DALI[%.2x] Supports color temperature", address_);
-
-                // TODO: Don't seem to be getting the full range here?
-                // Tc(cool)=153, Tc(warm)=370
-                uint16_t coolest = bus->dali.color.queryParameter(address_, DaliColorParam::ColourTemperatureTcCoolest);
-                uint16_t warmest = bus->dali.color.queryParameter(address_, DaliColorParam::ColourTemperatureTcWarmest);
-
-                ESP_LOGD(TAG, "Tc(cool)=%d, Tc(warm)=%d", coolest, warmest);
-                if (coolest > COLOR_MIREK_WARMEST || warmest > COLOR_MIREK_WARMEST) {
-                    ESP_LOGW(TAG, "Tc min/max is out of range!");
-                } else {
-                    // Store reported coolest/warmest mired values for mapping.
-                    // NOTE: Not updating the configuration-provided warm/cool values, those are for UI only.
-                    // Ultimately we don't really want to trust the mired range reported by the dimmer
-                    // as it depends on the LED strip attached. So we map the UI range into the reported range.
-                    this->dali_tc_coolest_ = (float)coolest;
-                    //this->dali_tc_warmest_ = (float)warmest;
-                }
-            }
-            else {
-                ESP_LOGD(TAG, "Does not support color temperature");
-            }
-
-            ESP_LOGD(TAG, "Sending configuration to device...");
-
-            if (this->brightness_curve_.has_value()) {
-                switch (this->brightness_curve_.value()) {
-                    case DaliLedDimmingCurve::LOGARITHMIC: ESP_LOGD(TAG, "Setting brightness curve to LOGARITHMIC"); break;
-                    case DaliLedDimmingCurve::LINEAR:      ESP_LOGD(TAG, "Setting brightness curve to LINEAR"); break;
-                }
-                bus->dali.led.setDimmingCurve(address_, this->brightness_curve_.value());
-            }
-
-            if (this->fade_rate_.has_value()) {
-                ESP_LOGD(TAG, "Setting fade rate: %d", this->fade_rate_.value());
-                bus->dali.lamp.setFadeRate(0, this->fade_rate_.value());
-            }
-            if (this->fade_time_.has_value()) {
-                ESP_LOGD(TAG, "Setting fade time: %d", this->fade_time_.value());
-                bus->dali.lamp.setFadeTime(0, this->fade_time_.value());
-            }
-
-            // bus->dali.lamp.setMinLevel(address_, 1);
-            // bus->dali.lamp.setMaxLevel(address_, 254);
-
-            // Query the actual brightness level of the device and 
-            // ensure this is reflected in the ESPHome component itself...
-            uint8_t current_level = bus->dali.lamp.getCurrentLevel(address_);
-            if (current_level != 0) {
-                // TODO: Do we need to take into account reported min/max brightness?
-                initial_brightness_ = (current_level * (1.0f/255.0f));
-                initial_has_brightness_ = true;
-                ESP_LOGD(TAG, "Restore brightness level: %.2f", initial_brightness_);
-            }
-
-            if (tc_supported_) {
-                uint16_t current_temperature = bus->dali.color.getColorTemperature(address_);
-                if (current_temperature != 0) {
-                    float mired = (float)current_temperature;
-                    // Need to convert mireds to 0..1 range
-                    initial_color_temp_ = (current_temperature - dali_tc_coolest_) / (dali_tc_warmest_ - dali_tc_coolest_);
-                    initial_has_color_temp_ = true;
-                    ESP_LOGD(TAG, "Restore colour temperature: %.2f", initial_color_temp_);
-                }
-            }
-
-            s_setup_instance = this;
-            state->set_initial_state(initial_state_trampoline);
-        }
-        else {
-            ESP_LOGW(TAG, "DALI device at addr %.2x not found!", address_);
-        }
-
-        //bus->dali.dumpStatusForDevice(address_);
+    // Level, min/max and groups were read by the bus into its model.
+    // Colour temperature is not part of the model: query it here.
+    //
+    // NOTE: Some DALI controllers report their device type is LED(6) even though they do also support color temperature,
+    // so let's explicitly check if they respond to this:
+    this->tc_supported_ = bus->dali.color.isTcCapable(this->address_);
+    if (!this->tc_supported_) {
+        ESP_LOGD(TAG, "DALI[%.2x] Does not support color temperature", this->address_);
+        return;
     }
-    else {
-        // TODO: How do we detect color temperature support for broadcast and group addresses?
+    ESP_LOGD(TAG, "DALI[%.2x] Supports color temperature", this->address_);
+
+    uint16_t coolest = bus->dali.color.queryParameter(this->address_, DaliColorParam::ColourTemperatureTcCoolest);
+    uint16_t warmest = bus->dali.color.queryParameter(this->address_, DaliColorParam::ColourTemperatureTcWarmest);
+    ESP_LOGD(TAG, "Tc(cool)=%d, Tc(warm)=%d", coolest, warmest);
+    if (coolest > COLOR_MIREK_WARMEST || warmest > COLOR_MIREK_WARMEST) {
+        ESP_LOGW(TAG, "Tc min/max is out of range!");
+    } else {
+        // Map the UI range (cold/warm_white_color_temperature) onto the range reported by the
+        // dimmer; the reported warmest is not trusted as it depends on the attached LED strip.
+        this->dali_tc_coolest_ = static_cast<float>(coolest);
     }
 
-
-    // if (this->color_mode_.has_value()) {
-    //     if (this->color_mode_.value() == DaliColorMode::COLOR_TEMPERATURE) {
-    //         tc_supported_ = true;
-    //         ESP_LOGD(TAG, "Override: enable color temperature support");
-    //     } else {
-    //         tc_supported_ = false;
-    //         ESP_LOGD(TAG, "Override: disable color temperature support");
-    //     }
-    // }
+    uint16_t current_temperature = bus->dali.color.getColorTemperature(this->address_);
+    if (current_temperature != 0) {
+        this->initial_color_temp_ =
+            (current_temperature - this->dali_tc_coolest_) / (this->dali_tc_warmest_ - this->dali_tc_coolest_);
+        this->last_temperature_ = current_temperature;
+    }
 }
 
 light::LightTraits dali::DaliLight::get_traits() {
@@ -150,79 +67,125 @@ light::LightTraits dali::DaliLight::get_traits() {
     // or force colour temperature support and hope the device recognizes the command...
     if (this->color_mode_.has_value()) {
         switch (this->color_mode_.value()) {
-            case DaliColorMode::COLOR_TEMPERATURE: 
+            case DaliColorMode::COLOR_TEMPERATURE:
                 this->tc_supported_ = true;
                 traits.set_supported_color_modes({light::ColorMode::COLOR_TEMPERATURE});
                 traits.set_min_mireds(this->cold_white_temperature_);
                 traits.set_max_mireds(this->warm_white_temperature_);
                 break;
-            case DaliColorMode::BRIGHTNESS:
-                this->tc_supported_ = false;
-                traits.set_supported_color_modes({light::ColorMode::BRIGHTNESS});
-                break;
             case DaliColorMode::ON_OFF:
                 this->tc_supported_ = false;
                 traits.set_supported_color_modes({light::ColorMode::ON_OFF});
                 break;
+            case DaliColorMode::BRIGHTNESS:
+            default:
+                this->tc_supported_ = false;
+                traits.set_supported_color_modes({light::ColorMode::BRIGHTNESS});
+                break;
         }
-    }
-    else {
+    } else if (this->tc_supported_) {
         // Device reports color temperature support
-        if (this->tc_supported_) {
-            traits.set_supported_color_modes({light::ColorMode::COLOR_TEMPERATURE});
-            traits.set_min_mireds(this->cold_white_temperature_);
-            traits.set_max_mireds(this->warm_white_temperature_);
-        }
-        else {
-            traits.set_supported_color_modes({light::ColorMode::BRIGHTNESS});
-        }
+        traits.set_supported_color_modes({light::ColorMode::COLOR_TEMPERATURE});
+        traits.set_min_mireds(this->cold_white_temperature_);
+        traits.set_max_mireds(this->warm_white_temperature_);
+    } else {
+        traits.set_supported_color_modes({light::ColorMode::BRIGHTNESS});
     }
 
     return traits;
 }
 
+/// ON_OFF entities only know on/off: compare and send them as off / max.
+static uint8_t normalise_level(light::LightState *state, uint8_t level) {
+    if (state->get_traits().supports_color_capability(light::ColorCapability::BRIGHTNESS))
+        return level;
+    return level > 0 ? 254 : 0;
+}
+
+uint8_t dali::DaliLight::displayed_level_() const {
+    const auto &v = this->state_->remote_values;
+    if (!v.is_on())
+        return 0;
+    return normalise_level(this->state_, dali_brightness_to_level(v.get_brightness()));
+}
+
+void dali::DaliLight::sync_from_model_(bool force) {
+    optional<uint8_t> model = bus->aggregate_level(this->address_);
+    if (!model.has_value())
+        return;
+    const uint8_t level = normalise_level(this->state_, *model);
+    if (!force && this->displayed_level_() == level)
+        return;
+
+    ESP_LOGV(TAG, "DALI[%.2x] mirror bus level %u", this->address_, level);
+    this->echo_ = level;
+    auto call = this->state_->make_call();
+    call.set_state(level > 0);
+    if (level > 0)
+        call.set_brightness_if_supported(dali_level_to_brightness(level));
+    if (force && this->initial_color_temp_.has_value()) {
+        const float mired = this->cold_white_temperature_ +
+                            *this->initial_color_temp_ * (this->warm_white_temperature_ - this->cold_white_temperature_);
+        call.set_color_temperature_if_supported(mired);
+    }
+    call.set_transition_length_if_supported(0);
+    call.perform();
+}
+
+void dali::DaliLight::on_dali_state_changed() {
+    // Before the first write, the boot sync takes care of it.
+    if (!this->booted_)
+        return;
+    // During our own transition the model holds the intermediate step we just sent
+    // while the entity shows the target: re-publishing would cancel the transition.
+    // The transition's last write leaves model and entity equal again.
+    if (this->state_->is_transformer_active())
+        return;
+    this->sync_from_model_(false);
+}
+
 void dali::DaliLight::write_state(light::LightState *state) {
-    bool on;
-    float brightness;
-    float color_temperature;
+    float brightness = 0.0f;
+    state->current_values_as_brightness(&brightness);
+    const uint8_t level = normalise_level(state, brightness > 0.0f ? dali_brightness_to_level(brightness) : 0);
 
-    static uint16_t last_temperature = 0;
-
-    state->current_values_as_binary(&on);
-    if (!on) {
-        // Short cut: send power off command
-        //bus->dali.lamp.turnOff(address_); // no fade
-        bus->dali.lamp.setBrightness(address_, 0); // fade
+    if (!this->booted_) {
+        // First write comes from the restored state: never send it, mirror the bus instead.
+        this->booted_ = true;
+        this->echo_.reset();
+        this->sync_from_model_(true);
         return;
     }
 
-    if (tc_supported_) {
-        state->current_values_as_ct(&color_temperature, &brightness);
+    if (this->echo_.has_value()) {
+        const bool ours = (*this->echo_ == level);
+        this->echo_.reset();
+        if (ours)
+            return;
+    }
+
+    bool force = false;
+    if (level > 0 && this->tc_supported_) {
+        float color_temperature, white_brightness;
+        state->current_values_as_ct(&color_temperature, &white_brightness);
 
         // Map temperature 0..1 to reported TC coolest/warmest mireds
         // NOTE: Not using the configuration warm/cool colours - these may not match the reported range of the DALI device.
-        float color_temperature_mired = (color_temperature * (dali_tc_warmest_ - dali_tc_coolest_)) + dali_tc_coolest_;
-
-        uint16_t dali_color_temperature = static_cast<uint16_t>(color_temperature_mired);
+        const float mired = (color_temperature * (this->dali_tc_warmest_ - this->dali_tc_coolest_)) + this->dali_tc_coolest_;
+        const uint16_t dali_color_temperature = static_cast<uint16_t>(mired);
 
         // Only update if temperature has changed, to allow faster brightness changes
-        if (dali_color_temperature != last_temperature) {
-            last_temperature = dali_color_temperature;
+        if (dali_color_temperature != this->last_temperature_) {
+            this->last_temperature_ = dali_color_temperature;
+            ESP_LOGD(TAG, "DALI[%.2x] Tc=%d", this->address_, dali_color_temperature);
 
-            ESP_LOGD(TAG, "DALI[%d] Tc=%d", address_, dali_color_temperature);
-
-            // IMPORTANT: Do not set start_fade (activate), or the color temperature fade will
-            // be cancelled when we next call setBrightness, and no color change will occur.
-            bus->dali.color.setColorTemperature(address_, dali_color_temperature, false);
+            // IMPORTANT: Do not set start_fade (activate): the DAPC below activates it.
+            // A colour-only change must therefore force the DAPC even if the level is unchanged.
+            bus->dali.color.setColorTemperature(this->address_, dali_color_temperature, false);
+            force = true;
         }
-    } else {
-        state->current_values_as_brightness(&brightness);
     }
 
-    int dali_brightness = static_cast<uint8_t>(brightness * this->dali_level_range_) + this->dali_level_min_ - 1;
-    if (dali_brightness < 1) dali_brightness = 1;
-    if (dali_brightness > 254) dali_brightness = 254;
-
-    ESP_LOGD(TAG, "DALI[%d] B=%.2f (%d)", address_, brightness, dali_brightness);
-    bus->dali.lamp.setBrightness(address_, (uint8_t)dali_brightness);
+    ESP_LOGD(TAG, "DALI[%.2x] level %u", this->address_, level);
+    bus->apply_level(this->address_, level, force);
 }
