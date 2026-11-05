@@ -136,10 +136,12 @@ void dali::DaliLight::on_dali_state_changed() {
     // Before the first write, the boot sync takes care of it.
     if (!this->booted_)
         return;
-    // During our own transition the model holds the intermediate step we just sent
-    // while the entity shows the target: re-publishing would cancel the transition.
-    // The transition's last write leaves model and entity equal again.
-    if (this->state_->is_transformer_active())
+    // A command of our own is in flight: the entity shows a target that has not
+    // (fully) reached the output yet, either a LightCall waiting for the next
+    // LightState::loop() (e.g. an HA group switching on its lights one by one)
+    // or a running transition. Re-publishing the model now would overwrite that
+    // command. Its write_state() will update the model; nothing to do here.
+    if (this->displayed_level_() != this->written_)
         return;
     this->sync_from_model_(false);
 }
@@ -157,11 +159,17 @@ void dali::DaliLight::write_state(light::LightState *state) {
         return;
     }
 
+    this->written_ = level;
+
     if (this->echo_.has_value()) {
         const bool ours = (*this->echo_ == level);
         this->echo_.reset();
-        if (ours)
+        if (ours) {
+            // The model may have moved again while this echo was pending
+            // (notifications are ignored meanwhile): catch up.
+            this->sync_from_model_(false);
             return;
+        }
     }
 
     bool force = false;

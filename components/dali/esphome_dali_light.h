@@ -79,6 +79,7 @@ class DaliLight : public light::LightOutput, public DaliStateListener, public Co
 
     bool booted_{false};
     optional<uint8_t> echo_;  ///< Level of a write_state() we caused ourselves
+    uint8_t written_{0};      ///< Level of the last write_state() (what the output was told)
 };
 
 }  // namespace dali
