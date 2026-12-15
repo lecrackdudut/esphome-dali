@@ -1,9 +1,11 @@
 #include <esphome.h>
 #include <esp_task_wdt.h>
 #include <driver/gpio.h>
+#include <cinttypes>
 #include "esphome_dali.h"
 #include "esphome_dali_light.h"
 #include "port.h"
+#include "esphome/core/version.h"
 
 #if defined(USE_ESP32) && defined(ARDUINO)
 #include <esp32-hal-timer.h>
@@ -180,14 +182,14 @@ void DaliBusComponent::discover_devices_() {
         if (m_initialize_addresses == DaliInitMode::InitializeAll) {
             short_addr_t new_addr = this->find_free_short_addr(is_discovered);
             if (new_addr > ADDR_SHORT_MAX) {
-                DALI_LOGE("  No free short address available for %.6x", long_addr);
+                DALI_LOGE("  No free short address available for %.6" PRIx32, long_addr);
                 dali.bus_manager.withdrawCurrentDevice();
                 continue;
             }
             if (short_addr <= ADDR_SHORT_MAX) {
-                DALI_LOGI("  Reassigning %.6x: %.2x -> %.2x", long_addr, short_addr, new_addr);
+                DALI_LOGI("  Reassigning %.6" PRIx32 ": %.2x -> %.2x", long_addr, short_addr, new_addr);
             } else {
-                DALI_LOGI("  Assigning short address %.2x to %.6x", new_addr, long_addr);
+                DALI_LOGI("  Assigning short address %.2x to %.6" PRIx32, new_addr, long_addr);
             }
             if (!dali.bus_manager.programShortAddress(new_addr)) {
                 DALI_LOGE("  Could not program short address");
@@ -197,7 +199,7 @@ void DaliBusComponent::discover_devices_() {
             short_addr = new_addr;
             is_discovered[short_addr] = true;
             dali.bus_manager.withdrawCurrentDevice();
-            DALI_LOGI("  Device %.6x @ %.2x", long_addr, short_addr);
+            DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, short_addr);
             if (!this->is_addr_reserved_yaml(short_addr) && m_addresses[short_addr] == 0) {
                 this->register_discovered_addr(short_addr, long_addr);
                 create_light_component(short_addr, long_addr);
@@ -207,7 +209,7 @@ void DaliBusComponent::discover_devices_() {
         }
 
         if (short_addr <= ADDR_SHORT_MAX) {
-            DALI_LOGI("  Device %.6x @ %.2x", long_addr, short_addr);
+            DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, short_addr);
 
             if (is_discovered[short_addr]) {
                 if (m_initialize_addresses == DaliInitMode::DiscoverOnly) {
@@ -252,7 +254,7 @@ void DaliBusComponent::discover_devices_() {
         }
         else if (short_addr == 0xFF) {
             if (m_initialize_addresses == DaliInitMode::DiscoverOnly) {
-                DALI_LOGI("  Device %.6x @ --", long_addr);
+                DALI_LOGI("  Device %.6" PRIx32 " @ --", long_addr);
                 DALI_LOGW("  No short address assigned!");
                 dali.bus_manager.withdrawCurrentDevice();
                 continue;
@@ -260,7 +262,7 @@ void DaliBusComponent::discover_devices_() {
             else {
                 short_addr = this->find_free_short_addr(is_discovered);
                 if (short_addr > ADDR_SHORT_MAX) {
-                    DALI_LOGE("  No free short address available for %.6x", long_addr);
+                    DALI_LOGE("  No free short address available for %.6" PRIx32, long_addr);
                     dali.bus_manager.withdrawCurrentDevice();
                     continue;
                 }
@@ -276,7 +278,7 @@ void DaliBusComponent::discover_devices_() {
                 dali.bus_manager.withdrawCurrentDevice();
 
                 is_discovered[short_addr] = true;
-                DALI_LOGI("  Device %.6x @ %.2x", long_addr, short_addr);
+                DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, short_addr);
                 if (!this->is_addr_reserved_yaml(short_addr) && m_addresses[short_addr] == 0) {
                     this->register_discovered_addr(short_addr, long_addr);
                     create_light_component(short_addr, long_addr);
@@ -285,7 +287,7 @@ void DaliBusComponent::discover_devices_() {
             }
         }
         else {
-            DALI_LOGW("  Device %.6x: unexpected short address 0x%.2x", long_addr, short_addr);
+            DALI_LOGW("  Device %.6" PRIx32 ": unexpected short address 0x%.2x", long_addr, short_addr);
             dali.bus_manager.withdrawCurrentDevice();
         }
     }
@@ -332,8 +334,10 @@ void DaliBusComponent::create_light_component(short_addr_t short_addr, uint32_t 
     static_cast<AppRegistrationAccessor&>(App).register_component_(light_state);
 
     // The bus is the source of truth: nothing to restore from flash.
+    // Since ESPHome 2026.10 (restore_state), that is the default of LightState.
+#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 10, 0)
     light_state->set_restore_mode(light::LIGHT_ALWAYS_OFF);
-    light_state->add_effects({});
+#endif
 
     // setup_state() runs when the LightState component starts (API/MQTT ready).
     // Do not call it here — 18 immediate bus queries during bus setup can block
@@ -426,7 +430,7 @@ void DaliBusComponent::dump_config() {
                 ESP_LOGCONFIG(TAG, "  Addresses:");
                 any = true;
             }
-            ESP_LOGCONFIG(TAG, "    %.2u = %.6x", i, m_addresses[i]);
+            ESP_LOGCONFIG(TAG, "    %.2u = %.6" PRIx32, i, m_addresses[i]);
         }
     }
 }

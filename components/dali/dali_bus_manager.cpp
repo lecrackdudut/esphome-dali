@@ -27,7 +27,7 @@ uint8_t DaliBusManager::autoAssignShortAddresses(uint8_t assign, bool reset) {
     uint32_t found_long;
 
     while (findNextAddress(found_short, found_long)) {
-        DALI_LOGD("Found long address: 0x%.6x", found_long);
+        DALI_LOGD("Found long address: 0x%.6" PRIx32, found_long);
 
         uint8_t program_short = (count << 1); // short address with command bit cleared
         uint8_t verify_short = 0xFF;
@@ -41,7 +41,7 @@ uint8_t DaliBusManager::autoAssignShortAddresses(uint8_t assign, bool reset) {
             if (found_short != 0xFF) {
                 verify_short = static_cast<uint8_t>(found_short << 1);
             } else {
-                DALI_LOGW("Device 0x%.6x has no short address", found_long);
+                DALI_LOGW("Device 0x%.6" PRIx32 " has no short address", found_long);
                 verify_short = 0xFF;
             }
         }
@@ -52,11 +52,11 @@ uint8_t DaliBusManager::autoAssignShortAddresses(uint8_t assign, bool reset) {
             if (port.receiveBackwardFrame() == 0xFF) {
                 DALI_LOGD("Short address verified: %.2x", verify_short);
             } else {
-                DALI_LOGE("Short address verification failed for 0x%.6x", found_long);
+                DALI_LOGE("Short address verification failed for 0x%.6" PRIx32, found_long);
                 delayMilliseconds(1000);
             }
         } else {
-            DALI_LOGW("Skipping verification for 0x%.6x (no short address)", found_long);
+            DALI_LOGW("Skipping verification for 0x%.6" PRIx32 " (no short address)", found_long);
         }
 
         withdrawCurrentDevice();
@@ -136,14 +136,14 @@ bool DaliBusManager::findNextAddress(short_addr_t& out_short_addr, uint32_t& out
     port.sendSpecialCommand(DaliSpecialCommand::QUERY_SHORT_ADDRESS, 0);
     uint8_t raw = port.receiveBackwardFrame();
     if (raw == 0) {
-        DALI_LOGW("Short address not found for %.6x", addr);
+        DALI_LOGW("Short address not found for %.6" PRIx32, addr);
         out_short_addr = 0xFF;
     } else if (raw == 0xFF) {
         out_short_addr = 0xFF;
     } else {
         out_short_addr = static_cast<short_addr_t>(raw >> 1);
         if (out_short_addr > ADDR_SHORT_MAX) {
-            DALI_LOGW("Invalid short address response 0x%.2x for %.6x", raw, addr);
+            DALI_LOGW("Invalid short address response 0x%.2x for %.6" PRIx32, raw, addr);
             out_short_addr = 0xFF;
         }
     }

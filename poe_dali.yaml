@@ -25,7 +25,9 @@ ethernet:
   type: RTL8201
   mdc_pin: GPIO23
   mdio_pin: GPIO18
-  clk_mode: GPIO0_OUT
+  clk:
+    mode: CLK_OUT
+    pin: GPIO0
   phy_addr: 0
 
   use_address: 192.168.101.73
@@ -37,6 +39,7 @@ external_components:
 
 # Enable Home Assistant API
 api:
+  custom_services: true  # Needed by the dali_up / dali_down actions
 
 #web_server:
 #  port: 80
