@@ -18,11 +18,6 @@ using namespace esphome::dali;
 
 namespace {
 
-class AppRegistrationAccessor : public esphome::Application {
-public:
-    using Application::register_component_;
-};
-
 class DynamicDaliLightState : public esphome::light::LightState {
 public:
     using esphome::light::LightState::LightState;
@@ -125,6 +120,11 @@ void DaliBusComponent::setup() {
     // Nothing that changes a light level is sent here: HA starts as a mirror of the bus.
     this->scan_devices_();
     this->provision_devices_();
+
+    // First call(): setup() of the lights created by discovery, now that the model is known.
+    for (auto* light : m_dynamic_lights) {
+        light->call();
+    }
 
 #ifdef USE_DALI_API_ACTIONS
     this->register_service(&DaliBusComponent::on_api_up_, "dali_up", {"target"});
@@ -363,17 +363,16 @@ void DaliBusComponent::create_light_component(short_addr_t short_addr, uint32_t 
         return;
     }
 
-    static_cast<AppRegistrationAccessor&>(App).register_component_(light_state);
+    // The LightState is not registered as an ESPHome component: the application's component
+    // list is sized at compile time and has no room for components created at run time (a
+    // component that does not fit is dropped silently, and its setup() never runs).
+    // The bus owns these lights instead: it runs their setup() and loop() itself, see call().
 
     // The bus is the source of truth: nothing to restore from flash.
     // Since ESPHome 2026.10 (restore_state), that is the default of LightState.
 #if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 10, 0)
     light_state->set_restore_mode(light::LIGHT_ALWAYS_OFF);
 #endif
-
-    // setup_state() runs when the LightState component starts (API/MQTT ready).
-    // Do not call it here — 18 immediate bus queries during bus setup can block
-    // entity registration and trip the watchdog.
 
     if (m_dynamic_lights.empty()) {
         this->enable_loop();
@@ -392,8 +391,9 @@ void DaliBusComponent::loop() {
         this->m_debug_hub.loop();
     }
 #endif
+    // call() rather than loop(): it honours the light disabling its own loop when idle.
     for (auto* light : m_dynamic_lights) {
-        light->loop();
+        light->call();
     }
     if (m_readback_pending && static_cast<int32_t>(millis() - m_readback_at) >= 0) {
         this->readback_dirty_();

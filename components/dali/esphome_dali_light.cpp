@@ -110,6 +110,8 @@ uint8_t dali::DaliLight::displayed_level_() const {
 }
 
 void dali::DaliLight::sync_from_model_(bool force) {
+    if (this->state_ == nullptr)
+        return;  // setup_state() has not run yet
     optional<uint8_t> model = bus->aggregate_level(this->address_);
     if (!model.has_value())
         return;

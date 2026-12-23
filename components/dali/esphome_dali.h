@@ -238,8 +238,8 @@ private:
     uint16_t m_desired_groups[ADDR_SHORT_MAX + 1] = {0};
     bool m_manage_groups{false};
 
-    // Dynamic lights created during discovery are not in ESPHome's looping_components_
-    // (that list is fixed at compile time). We drive their loop() manually.
+    // Lights created during discovery are not ESPHome components (the component list is
+    // fixed at compile time): the bus runs their setup() and loop() itself.
     std::vector<esphome::light::LightState*> m_dynamic_lights;
 };
 

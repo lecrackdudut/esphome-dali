@@ -269,19 +269,16 @@ async def to_code(config: OrderedDict):
         # making the core think there is at least one light defined.
         CORE.register_platform_component("light", bus)
 
-        # Runtime discovery calls App.register_light() / register_component_()
-        # for each device. ESPHome sizes lights_ and components_ StaticVectors at
-        # compile time from platform_counts / component_ids — extra push_back()
-        # calls are silently dropped when the vector is full.
+        # Runtime discovery calls App.register_light() for each device. ESPHome
+        # sizes the lights_ StaticVector at compile time from platform_counts —
+        # extra push_back() calls are silently dropped when the vector is full.
+        #
+        # The discovered lights are deliberately not registered as components:
+        # ESPHOME_COMPONENT_COUNT cannot be raised from here (a second define of
+        # it only wins or loses against the core's by alphabetical order), so
+        # the bus runs their setup() and loop() itself.
         max_discovered = config[CONF_MAX_DISCOVERED_LIGHTS]
         CORE.platform_counts["light"] += max_discovered - 1
-
-        base_component_count = len(CORE.component_ids)
-        for i in range(max_discovered):
-            CORE.component_ids.add(f"__dali_dynamic_reserve_{i}")
-
-        # Override ESPHOME_COMPONENT_COUNT emitted earlier by esphome core.
-        cg.add_define("ESPHOME_COMPONENT_COUNT", base_component_count + max_discovered)
 
     init_addrs = config.get(CONF_INITIALIZE_ADDRESSES, False)
     if init_addrs is True or init_addrs == 'unassigned':
