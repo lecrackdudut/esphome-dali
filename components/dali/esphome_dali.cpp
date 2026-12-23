@@ -180,11 +180,32 @@ void DaliBusComponent::discover_devices_() {
 
     uint8_t count = 0;
     uint8_t clash_retries = 0;
+    uint8_t withdraw_retries = 0;
+    uint32_t last_long_addr = UINT32_MAX;
     short_addr_t short_addr = 0xFF;
     uint32_t long_addr = 0;
     while (dali.bus_manager.findNextAddress(short_addr, long_addr)) {
         delay(1);
         esp_task_wdt_reset();
+
+        // The device just handled is still answering: WITHDRAW was lost or is not honoured.
+        // Do not handle it again, it would be given a new short address each time, forever.
+        if (long_addr == last_long_addr) {
+            if (++withdraw_retries > 3) {
+                DALI_LOGE("  Device %.6" PRIx32 " ignores WITHDRAW, stopping discovery", long_addr);
+                break;
+            }
+            DALI_LOGW("  Device %.6" PRIx32 " still answering, sending WITHDRAW again", long_addr);
+            dali.bus_manager.withdrawCurrentDevice();
+            continue;
+        }
+        last_long_addr = long_addr;
+        withdraw_retries = 0;
+
+        if (count > ADDR_SHORT_MAX) {
+            DALI_LOGE("  More than %d devices found, stopping discovery (noisy bus?)", ADDR_SHORT_MAX + 1);
+            break;
+        }
 
         if (dali.bus_manager.isAddressClash()) {
             // Programming now would give the same short address to all of them.
@@ -193,6 +214,7 @@ void DaliBusComponent::discover_devices_() {
                 clash_retries++;
                 DALI_LOGW("  Random address clash, randomizing again");
                 dali.bus_manager.randomize();
+                last_long_addr = UINT32_MAX;
             } else {
                 DALI_LOGE("  Cannot tell apart the devices at %.6" PRIx32 ", skipping them", long_addr);
                 dali.bus_manager.withdrawCurrentDevice();
@@ -479,14 +501,18 @@ void DaliBusComponent::sendForwardFrame(uint8_t address, uint8_t data) {
         DALI_LOGD("TX: %02x %02x", address, data);
     }
 
+    // Bus sequences (address search, provisioning) block for much longer than the 5 s task
+    // watchdog. One frame is bounded to 500 ms, so feeding here covers them all; the
+    // sequences themselves must be bounded, as the watchdog will not break them.
+    esp_task_wdt_reset();
+
     uint8_t frame[2] = { address, data };
     uint8_t result = this->m_phy.tx_wait(frame, 16, 500);
+    this->m_last_tx_ok = (result == DALI_PHY_OK);
 #ifdef USE_DALI_DEBUG
     if (this->m_debug) {
         this->m_debug_hub.on_tx(address, data, result);
     }
-#else
-    (void) result;
 #endif
 }
 
@@ -497,6 +523,9 @@ uint8_t DaliBusComponent::receiveBackwardFrame(unsigned long timeout_ms) {
 
 DaliReply DaliBusComponent::receiveReply(uint8_t& data, unsigned long timeout_ms) {
     data = 0;
+    // Nothing was sent (bus held low or unpowered): whatever is on the bus is not a reply.
+    if (!this->m_last_tx_ok)
+        return DaliReply::NONE;
     uint8_t result = this->m_phy.receive_backward_ex(&data, timeout_ms);
 
     if (DEBUG_LOG_RXTX) {

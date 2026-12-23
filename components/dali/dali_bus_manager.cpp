@@ -26,7 +26,7 @@ uint8_t DaliBusManager::autoAssignShortAddresses(uint8_t assign, bool reset) {
     short_addr_t found_short;
     uint32_t found_long;
 
-    while (findNextAddress(found_short, found_long)) {
+    while (count <= ADDR_SHORT_MAX && findNextAddress(found_short, found_long)) {
         DALI_LOGD("Found long address: 0x%.6" PRIx32, found_long);
 
         uint8_t program_short = (count << 1); // short address with command bit cleared

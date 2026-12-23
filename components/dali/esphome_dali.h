@@ -197,6 +197,7 @@ private:
     void create_light_component(short_addr_t short_addr, uint32_t long_addr);
 
     dali_phy::DaliPhy m_phy;
+    bool m_last_tx_ok{false};
     void* m_timer{nullptr};
 
     esphome::GPIOPin* m_rxPin{nullptr};
