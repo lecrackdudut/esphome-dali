@@ -8,8 +8,23 @@
 
 namespace dali_phy {
 
-// Require this many idle samples before transmit (~1.35 ms at 9600 Hz).
-static constexpr uint8_t BEFORE_CMD_IDLE_SAMPLES = 13;
+// Idle samples required before a forward frame, counted once the 2 stop bits (1.67 ms) of the
+// previous frame are over: 115 samples = 12 ms, i.e. 13.6 ms after its last bit.
+// DALI requires at least 13.5 ms there (IEC 62386-101; 9.17 ms for DALI-1 gear), and gear is
+// allowed to ignore a frame that comes sooner. This used to be 13 samples (1.35 ms).
+static constexpr uint8_t BEFORE_CMD_IDLE_SAMPLES = 115;
+
+// How long to wait for a backward frame to start. Gear must start it at most 10.5 ms after
+// the forward frame; the wait begins about 2.7 ms after it, so this accepts up to 15.7 ms.
+static constexpr uint32_t REPLY_START_TIMEOUT_MS = 13;
+
+// A backward frame holds the bus low for 9 half bits (36 samples), overlapping frames for
+// longer. Fewer low samples than this is a glitch: it must not count as a reply, least of
+// all during an address search, where any reply means YES.
+static constexpr uint8_t MIN_FRAME_LOW_SAMPLES = 12;
+
+// Longest time spent on one reply, when the bus is still busy at the normal timeout.
+static constexpr uint32_t REPLY_HARD_TIMEOUT_MS = 40;
 
 #define IDLE 0
 #define RX 1
@@ -244,6 +259,14 @@ uint8_t DaliPhy::rx(uint8_t *ddata) {
     case COMPLETED:
       this->rxstate = EMPTY;
       {
+        // The last byte is the idle marker added by timer(), not samples.
+        uint16_t low = 0;
+        for (uint8_t i = 0; i + 1 < this->rxpos; i++) {
+          for (uint8_t b = static_cast<uint8_t>(~this->rxdata[i]); b != 0; b &= b - 1)
+            low++;
+        }
+        if (low < MIN_FRAME_LOW_SAMPLES)
+          return 0;
         uint8_t dlen = this->_man_decode(this->rxdata, this->rxpos * 8, ddata);
         if (dlen < 3)
           return 2;
@@ -259,14 +282,16 @@ uint8_t DaliPhy::tx_wait(uint8_t *data, uint8_t bitlen, uint32_t timeout_ms) {
     return DALI_PHY_RESULT_FRAME_TOO_LONG;
   uint32_t start_ms = this->milli();
   while (true) {
-    while (this->idlecnt < BEFORE_CMD_IDLE_SAMPLES) {
+    // idlecnt only restarts when the bus returns to idle: while a frame is being received,
+    // or during the break that follows a collision, it still holds its previous value.
+    // Without the state check, the frame would start right after that activity, with no
+    // idle time at all, and the gear could not tell it apart from what came before.
+    while (this->busstate != IDLE || this->idlecnt < BEFORE_CMD_IDLE_SAMPLES) {
       if (this->milli() - start_ms > timeout_ms)
         return DALI_PHY_RESULT_TIMEOUT;
     }
-    while (this->tx(data, bitlen) != DALI_PHY_OK) {
-      if (this->milli() - start_ms > timeout_ms)
-        return DALI_PHY_RESULT_TIMEOUT;
-    }
+    if (this->tx(data, bitlen) != DALI_PHY_OK)
+      continue;  // the bus became busy in between
     uint8_t rv;
     while (true) {
       rv = this->tx_state();
@@ -287,7 +312,7 @@ uint8_t DaliPhy::tx_wait(uint8_t *data, uint8_t bitlen, uint32_t timeout_ms) {
 uint8_t DaliPhy::receive_backward_ex(uint8_t *out_data, uint32_t timeout_ms) {
   uint8_t data[4];
   uint32_t rx_start_ms = this->milli();
-  uint32_t rx_timeout_ms = timeout_ms < 10 ? timeout_ms : 10;
+  uint32_t rx_timeout_ms = timeout_ms < REPLY_START_TIMEOUT_MS ? timeout_ms : REPLY_START_TIMEOUT_MS;
 
   while (true) {
     uint8_t rv = this->rx(data);
@@ -315,8 +340,11 @@ uint8_t DaliPhy::receive_backward_ex(uint8_t *out_data, uint32_t timeout_ms) {
         return this->last_rx_result_;
     }
     if (this->milli() - rx_start_ms > rx_timeout_ms) {
-      // A frame still in progress is not silence: staggered replies from several
-      // devices can overlap into something longer than a single frame.
+      // Something is still being received: let it end, so that rx() can tell a frame from a
+      // glitch. Staggered replies from several devices can overlap into something longer
+      // than a single frame; a bus that never goes quiet is not silence either.
+      if (rv == 1 && this->milli() - rx_start_ms <= REPLY_HARD_TIMEOUT_MS)
+        continue;
       this->last_rx_result_ = (rv == 1) ? DALI_PHY_RESULT_INVALID_REPLY : DALI_PHY_RESULT_NO_REPLY;
       if (out_data != nullptr)
         *out_data = 0;

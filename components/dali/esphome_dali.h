@@ -178,6 +178,7 @@ public: // DaliPort
 
 private:
     void discover_devices_();
+    void adopt_device_(short_addr_t short_addr, uint32_t long_addr);
     void scan_devices_();
     void provision_devices_();
     void readback_dirty_();
@@ -217,7 +218,9 @@ private:
 
     uint8_t m_discovery_devices_found{0};
     uint8_t m_discovery_lights_created{0};
-    bool m_discovery_compare_ok{false};
+    uint8_t m_discovery_assigned{0};
+    uint32_t m_discovery_ms{0};
+    const char* m_discovery_status{"not run"};
 
     // State model
     DaliDeviceState m_devices[ADDR_SHORT_MAX + 1];

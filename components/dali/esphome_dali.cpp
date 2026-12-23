@@ -132,67 +132,127 @@ void DaliBusComponent::setup() {
 #endif
 }
 
+void DaliBusComponent::adopt_device_(short_addr_t short_addr, uint32_t long_addr) {
+    if (this->is_addr_reserved_yaml(short_addr)) {
+        DALI_LOGD("  Ignoring, already defined in YAML");
+        return;
+    }
+    if (m_addresses[short_addr] != 0) {
+        DALI_LOGD("  Ignoring, already discovered");
+        return;
+    }
+    // 0 and 0xFFFFFF mean "unknown" and "defined in YAML" in m_addresses
+    if (long_addr == 0) {
+        long_addr = 1;
+    } else if (long_addr >= 0xFFFFFF) {
+        long_addr = 0xFFFFFE;
+    }
+    this->register_discovered_addr(short_addr, long_addr);
+    create_light_component(short_addr, long_addr);
+    this->m_discovery_lights_created++;
+}
+
 void DaliBusComponent::discover_devices_() {
-    if (dali.bus_manager.isControlGearPresent()) {
-        DALI_LOGD("Detected control gear on bus");
-    } else {
+    const uint32_t started = millis();
+    const DaliInitMode mode = this->m_initialize_addresses;
+
+    if (!dali.bus_manager.isControlGearPresent()) {
         DALI_LOGE("No DALI control gear detected on bus!");
+        this->m_discovery_status = "no control gear answers";
+        return;
+    }
+    DALI_LOGD("Detected control gear on bus");
+
+    // Short addresses that must not be handed out to another device
+    bool in_use[ADDR_SHORT_MAX + 1] = {false};
+    // Short addresses that several devices answer to
+    bool duplicated[ADDR_SHORT_MAX + 1] = {false};
+    uint8_t duplicates = 0;
+
+    if (mode != DaliInitMode::InitializeAll) {
+        // Devices that already have a short address are asked for by address: this takes a few
+        // seconds whatever their number, and does not depend on the search below.
+        DALI_LOGI("Scanning short addresses...");
+        for (short_addr_t a = 0; a <= ADDR_SHORT_MAX; a++) {
+            if (!dali.bus_manager.isControlGearPresent(a)) {
+                continue;
+            }
+            in_use[a] = true;
+            this->m_discovery_devices_found++;
+
+            bool garbled = false;
+            const uint32_t long_addr = dali.bus_manager.queryAddress(a, &garbled);
+            if (garbled) {
+                DALI_LOGW("  Several devices answer at short address %.2x", a);
+                duplicated[a] = true;
+                duplicates++;
+            } else {
+                DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, a);
+            }
+            this->adopt_device_(a, long_addr);
+        }
+    }
+
+    if (mode == DaliInitMode::DiscoverOnly) {
+        this->m_discovery_status = "ok";
+        if (duplicates > 0) {
+            DALI_LOGW("Duplicate short addresses detected on the bus!");
+            DALI_LOGW("  Devices may report inconsistent capabilities.");
+            DALI_LOGW("  You should fix your address assignments.");
+            this->m_discovery_status = "duplicate short addresses on the bus";
+        }
+        if (dali.bus_manager.isMissingShortAddress()) {
+            DALI_LOGW("Some devices have no short address (set initialize_addresses: true to assign them)");
+            this->m_discovery_status = "some devices have no short address";
+        }
+        this->m_discovery_ms = millis() - started;
         return;
     }
 
-    // Short addresses that must not be handed out to another device
-    bool in_use[ADDR_SHORT_MAX+1] = {false};
-
-    if (this->m_initialize_addresses == DaliInitMode::InitializeUnassigned) {
-        // The search returns devices in random order: without this, a new device could be
-        // given the address of an existing one that has not been found yet.
-        for (short_addr_t i = 0; i <= ADDR_SHORT_MAX; i++) {
-            in_use[i] = dali.bus_manager.isControlGearPresent(i);
-            esp_task_wdt_reset();
+    // Only the devices that need a short address take part in the search: a device that
+    // already has one is not touched, and a boot with nothing to assign ends here quickly.
+    if (mode == DaliInitMode::InitializeAll) {
+        DALI_LOGW("Reinitializing ALL DALI short addresses (factory-style reset)");
+        dali.bus_manager.initialize(ASSIGN_ALL);
+    } else {
+        DALI_LOGI("Looking for devices without a short address...");
+        dali.bus_manager.initialize(ASSIGN_UNINITIALIZED);
+        for (short_addr_t a = 0; a <= ADDR_SHORT_MAX; a++) {
+            if (duplicated[a]) {
+                dali.bus_manager.initialize((a << 1) | DALI_COMMAND);
+            }
         }
     }
+    dali.bus_manager.randomize();
+    dali.bus_manager.startAddressScan(false);
 
-    if (this->m_initialize_addresses != DaliInitMode::DiscoverOnly) {
-        if (this->m_initialize_addresses == DaliInitMode::InitializeAll) {
-            DALI_LOGW("Reinitializing ALL DALI short addresses (factory-style reset)");
-            dali.bus_manager.initialize(ASSIGN_ALL);
-        }
-        else if (this->m_initialize_addresses == DaliInitMode::InitializeUnassigned) {
-            DALI_LOGI("Randomizing addresses for unassigned DALI devices");
-            dali.bus_manager.initialize(ASSIGN_UNINITIALIZED);
-        }
-
-        dali.bus_manager.randomize();
-        dali.bus_manager.terminate();
-    }
-
-    DALI_LOGI("Begin device discovery...");
-    dali.bus_manager.startAddressScan();
-
-    // COMPARE probe (devices must be in INITIALISE mode from startAddressScan)
-    this->m_discovery_compare_ok = dali.bus_manager.compareSearchAddress(0xFFFFFF);
-
-    bool duplicate_detected = false;
-    bool is_discovered[ADDR_SHORT_MAX+1];
-    for (int i = 0; i <= ADDR_SHORT_MAX; i++) {
-        is_discovered[i] = false;
-    }
-
-    uint8_t count = 0;
+    // Every exit of this loop is bounded: the boot must complete even on a bus that misbehaves.
+    static const uint8_t MAX_HANDLED = ADDR_SHORT_MAX + 1 + 16;
+    const char* status = "ok";
+    bool kept[ADDR_SHORT_MAX + 1] = {false};  // Duplicates: the first device found keeps the address
+    uint8_t handled = 0;
     uint8_t clash_retries = 0;
     uint8_t withdraw_retries = 0;
+    uint8_t program_failures = 0;
     uint32_t last_long_addr = UINT32_MAX;
     short_addr_t short_addr = 0xFF;
     uint32_t long_addr = 0;
-    while (dali.bus_manager.findNextAddress(short_addr, long_addr)) {
+
+    while (true) {
+        if (!dali.bus_manager.findNextAddress(short_addr, long_addr)) {
+            if (dali.bus_manager.isScanFailed()) {
+                status = "aborted: unreliable replies from the bus";
+            }
+            break;
+        }
         delay(1);
-        esp_task_wdt_reset();
 
         // The device just handled is still answering: WITHDRAW was lost or is not honoured.
         // Do not handle it again, it would be given a new short address each time, forever.
         if (long_addr == last_long_addr) {
             if (++withdraw_retries > 3) {
-                DALI_LOGE("  Device %.6" PRIx32 " ignores WITHDRAW, stopping discovery", long_addr);
+                DALI_LOGE("  Device %.6" PRIx32 " ignores WITHDRAW, stopping", long_addr);
+                status = "aborted: a device ignores WITHDRAW";
                 break;
             }
             DALI_LOGW("  Device %.6" PRIx32 " still answering, sending WITHDRAW again", long_addr);
@@ -202,14 +262,15 @@ void DaliBusComponent::discover_devices_() {
         last_long_addr = long_addr;
         withdraw_retries = 0;
 
-        if (count > ADDR_SHORT_MAX) {
-            DALI_LOGE("  More than %d devices found, stopping discovery (noisy bus?)", ADDR_SHORT_MAX + 1);
+        if (++handled > MAX_HANDLED) {
+            DALI_LOGE("  More devices found than there are short addresses, stopping");
+            status = "aborted: more devices found than short addresses";
             break;
         }
 
         if (dali.bus_manager.isAddressClash()) {
             // Programming now would give the same short address to all of them.
-            if (m_initialize_addresses != DaliInitMode::DiscoverOnly && clash_retries < 5) {
+            if (clash_retries < 5) {
                 // Withdrawn devices stay withdrawn and short addresses are not affected.
                 clash_retries++;
                 DALI_LOGW("  Random address clash, randomizing again");
@@ -218,21 +279,25 @@ void DaliBusComponent::discover_devices_() {
             } else {
                 DALI_LOGE("  Cannot tell apart the devices at %.6" PRIx32 ", skipping them", long_addr);
                 dali.bus_manager.withdrawCurrentDevice();
+                status = "incomplete: devices keep choosing the same random address";
             }
             continue;
         }
 
-        count++;
-        this->m_discovery_devices_found = count;
+        bool assign = true;
+        if (mode == DaliInitMode::InitializeUnassigned && short_addr <= ADDR_SHORT_MAX && !kept[short_addr]) {
+            // First device found at a duplicated short address: it keeps it.
+            kept[short_addr] = true;
+            in_use[short_addr] = true;
+            assign = false;
+        }
 
-        // Factory-style reset: ignore previous short addresses and reassign
-        // every device to the next free slot (0,1,2…, skipping YAML-reserved).
-        if (m_initialize_addresses == DaliInitMode::InitializeAll) {
-            short_addr_t new_addr = this->find_free_short_addr(in_use);
+        if (assign) {
+            const short_addr_t new_addr = this->find_free_short_addr(in_use);
             if (new_addr > ADDR_SHORT_MAX) {
                 DALI_LOGE("  No free short address available for %.6" PRIx32, long_addr);
-                dali.bus_manager.withdrawCurrentDevice();
-                continue;
+                status = "incomplete: no free short address left";
+                break;
             }
             if (short_addr <= ADDR_SHORT_MAX) {
                 DALI_LOGI("  Reassigning %.6" PRIx32 ": %.2x -> %.2x", long_addr, short_addr, new_addr);
@@ -242,117 +307,31 @@ void DaliBusComponent::discover_devices_() {
             // Reserved even if verification fails: the device may have stored it anyway
             in_use[new_addr] = true;
             if (!dali.bus_manager.programShortAddress(new_addr)) {
-                DALI_LOGE("  Could not program short address");
+                DALI_LOGE("  Device %.6" PRIx32 " does not confirm short address %.2x", long_addr, new_addr);
                 dali.bus_manager.withdrawCurrentDevice();
+                if (++program_failures >= 3) {
+                    status = "aborted: devices do not confirm their short address";
+                    break;
+                }
+                status = "incomplete: a device did not confirm its short address";
                 continue;
             }
             short_addr = new_addr;
-            is_discovered[short_addr] = true;
-            dali.bus_manager.withdrawCurrentDevice();
-            DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, short_addr);
-            if (!this->is_addr_reserved_yaml(short_addr) && m_addresses[short_addr] == 0) {
-                this->register_discovered_addr(short_addr, long_addr);
-                create_light_component(short_addr, long_addr);
-                this->m_discovery_lights_created++;
-            }
-            continue;
+            this->m_discovery_assigned++;
+            this->m_discovery_devices_found++;
         }
 
-        if (short_addr <= ADDR_SHORT_MAX) {
-            DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, short_addr);
-
-            if (is_discovered[short_addr]) {
-                if (m_initialize_addresses == DaliInitMode::DiscoverOnly) {
-                    DALI_LOGW("  WARNING: Duplicate short address detected!");
-                    duplicate_detected = true;
-                }
-                else {
-                    short_addr = this->find_free_short_addr(in_use);
-                    if (short_addr > ADDR_SHORT_MAX) {
-                        DALI_LOGE("  No free short address available");
-                        dali.bus_manager.withdrawCurrentDevice();
-                        continue;
-                    }
-                    DALI_LOGD("  Duplicate short address detected, assigning a new address: %.2x", short_addr);
-
-                    in_use[short_addr] = true;
-                    if (!dali.bus_manager.programShortAddress(short_addr)) {
-                        DALI_LOGE("  Could not program short address");
-                        dali.bus_manager.withdrawCurrentDevice();
-                        short_addr = 0xFF;
-                        continue;
-                    }
-                    is_discovered[short_addr] = true;
-                }
-            }
-            else {
-                is_discovered[short_addr] = true;
-                in_use[short_addr] = true;
-            }
-
-            dali.bus_manager.withdrawCurrentDevice();
-
-            if (this->is_addr_reserved_yaml(short_addr)) {
-                DALI_LOGD("  Ignoring, already defined in YAML");
-            }
-            else if (m_addresses[short_addr] != 0) {
-                DALI_LOGD("  Ignoring, already discovered");
-            }
-            else {
-                this->register_discovered_addr(short_addr, long_addr);
-                create_light_component(short_addr, long_addr);
-                this->m_discovery_lights_created++;
-            }
-        }
-        else if (short_addr == 0xFF) {
-            if (m_initialize_addresses == DaliInitMode::DiscoverOnly) {
-                DALI_LOGI("  Device %.6" PRIx32 " @ --", long_addr);
-                DALI_LOGW("  No short address assigned!");
-                dali.bus_manager.withdrawCurrentDevice();
-                continue;
-            }
-            else {
-                short_addr = this->find_free_short_addr(in_use);
-                if (short_addr > ADDR_SHORT_MAX) {
-                    DALI_LOGE("  No free short address available for %.6" PRIx32, long_addr);
-                    dali.bus_manager.withdrawCurrentDevice();
-                    continue;
-                }
-                DALI_LOGI("  Assigning short address: %.2x", short_addr);
-
-                in_use[short_addr] = true;
-                if (!dali.bus_manager.programShortAddress(short_addr)) {
-                    DALI_LOGE("  Could not program short address");
-                    dali.bus_manager.withdrawCurrentDevice();
-                    short_addr = 0xFF;
-                    continue;
-                }
-
-                dali.bus_manager.withdrawCurrentDevice();
-
-                is_discovered[short_addr] = true;
-                DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, short_addr);
-                if (!this->is_addr_reserved_yaml(short_addr) && m_addresses[short_addr] == 0) {
-                    this->register_discovered_addr(short_addr, long_addr);
-                    create_light_component(short_addr, long_addr);
-                    this->m_discovery_lights_created++;
-                }
-            }
-        }
-        else {
-            DALI_LOGW("  Device %.6" PRIx32 ": unexpected short address 0x%.2x", long_addr, short_addr);
-            dali.bus_manager.withdrawCurrentDevice();
-        }
+        dali.bus_manager.withdrawCurrentDevice();
+        DALI_LOGI("  Device %.6" PRIx32 " @ %.2x", long_addr, short_addr);
+        this->adopt_device_(short_addr, long_addr);
     }
 
-    DALI_LOGD("No more devices found!");
     dali.bus_manager.endAddressScan();
 
-    if (duplicate_detected) {
-        DALI_LOGW("Duplicate short addresses detected on the bus!");
-        DALI_LOGW("  Devices may report inconsistent capabilities.");
-        DALI_LOGW("  You should fix your address assignments.");
-    }
+    this->m_discovery_status = status;
+    this->m_discovery_ms = millis() - started;
+    DALI_LOGI("Discovery %s: %u device(s), %u short address(es) assigned, %.1f s", status,
+              this->m_discovery_devices_found, this->m_discovery_assigned, this->m_discovery_ms / 1000.0f);
 }
 
 void DaliBusComponent::on_shutdown() {
@@ -436,8 +415,10 @@ void DaliBusComponent::dump_config() {
             init_mode = "initialize unassigned";
         }
         ESP_LOGCONFIG(TAG, "  Initialize addresses: %s", init_mode);
-        ESP_LOGCONFIG(TAG, "  COMPARE probe: %s", m_discovery_compare_ok ? "ok" : "failed");
+        // Discovery runs before the API is up: this is where its outcome shows in the HA logs.
+        ESP_LOGCONFIG(TAG, "  Discovery result: %s (%.1f s)", m_discovery_status, m_discovery_ms / 1000.0f);
         ESP_LOGCONFIG(TAG, "  Devices found: %u", m_discovery_devices_found);
+        ESP_LOGCONFIG(TAG, "  Short addresses assigned: %u", m_discovery_assigned);
         ESP_LOGCONFIG(TAG, "  Lights created: %u", m_discovery_lights_created);
     }
     ESP_LOGCONFIG(TAG, "  Control Gear: %s", dali.bus_manager.isControlGearPresent() ? "present" : "not present");

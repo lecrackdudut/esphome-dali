@@ -131,26 +131,38 @@ automation:
 
 ## Address assignment
 
-Short-address commissioning follows the IEC 62386-102 sequence when `initialize_addresses` is enabled:
+Set with `initialize_addresses` (discovery must be enabled):
 
 | Value | Behaviour |
 |---|---|
 | `false` (default) | Discover existing short addresses only |
-| `true` / `unassigned` | Assign short addresses to devices that have none |
+| `true` / `unassigned` | Also assign short addresses to devices that have none |
 | `all` | **Factory-style reset**: re-randomize and reassign every device to free slots (0,1,2…, skipping YAML-reserved addresses) |
 
-Sequence for `unassigned` / `all`:
+What happens at boot:
 
-1. `unassigned` only: query short addresses 0-63, so that addresses already in use are never handed out
-2. INITIALISE (unassigned only, or all devices)
-3. RANDOMISE, then wait for the new random addresses (100 ms max)
-4. Binary search (SEARCHADDR + COMPARE). Several devices answer COMPARE at once, so a garbled reply counts as YES
-5. PROGRAM SHORT ADDRESS + VERIFY (RANDOMISE again if several devices share a random address)
-6. WITHDRAW (repeat until no devices respond)
+1. **Scan** (`false` and `unassigned`): each short address 0-63 is queried. Devices that already have an address are found this way, in about 5 s whatever their number. Nothing is written to them.
+2. **Search** (`unassigned` and `all`), IEC 62386-102:
+   1. INITIALISE: only devices without a short address (`unassigned`), or every device (`all`)
+   2. RANDOMISE, then wait for the new random addresses
+   3. Binary search (SEARCHADDR + COMPARE). Several devices answer COMPARE at once, so a garbled reply counts as YES
+   4. QUERY SHORT ADDRESS: the device found must answer, otherwise the search is done again
+   5. PROGRAM SHORT ADDRESS + VERIFY (RANDOMISE again if several devices share a random address)
+   6. WITHDRAW, and back to 3 until no device answers
+
+The search takes about 3.5 s per device to address and blocks the boot meanwhile: the node only joins the network once it is over. With `unassigned`, that only happens when a new device is on the bus; later boots only run the scan. Two devices found at the same short address during the scan are also separated by the search.
+
+The search gives up, and the boot goes on, when the bus does not behave: replies that contradict each other, a device that ignores WITHDRAW or does not confirm its address. Addresses already assigned are kept, so the next boot carries on with the remaining devices.
+
+Discovery runs before the API is connected, so its log lines only show on the serial port. Its outcome is repeated in the configuration dump, which Home Assistant shows when it connects to the logs:
+
+```
+[C][dali]:   Discovery result: ok (13.4 s)
+[C][dali]:   Devices found: 13
+[C][dali]:   Short addresses assigned: 3
+```
 
 **Warning:** `initialize_addresses: all` rewrites every short address on the bus each boot. Use once to clean up a messy bus, then set `false` or `unassigned`.
-
-After short addresses are programmed into your drivers and stable across power cycles, set `initialize_addresses: false` to discover existing addresses without re-randomizing.
 
 ## Home Assistant migration
 
