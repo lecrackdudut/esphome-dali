@@ -225,11 +225,25 @@ enum class DaliLedDimmingCurve : uint8_t {
     LINEAR = 1
 };
 
+/// @brief Outcome of waiting for a backward frame
+enum class DaliReply : uint8_t {
+    NONE,    // Bus stayed idle
+    VALID,   // One well-formed 8-bit frame
+    GARBLED, // Bus activity that does not decode: typically several devices replying at once
+};
+
 /// @brief Abstract class for interfacing with a physical DALI bus
 class DaliPort {
 public:
     virtual void sendForwardFrame(uint8_t address, uint8_t data) = 0;
     virtual uint8_t receiveBackwardFrame(unsigned long timeout_ms = 100);
+
+    /// @brief Wait for a reply, telling silence apart from overlapping replies.
+    /// Ports that cannot detect garbled frames report any non-zero byte as valid.
+    virtual DaliReply receiveReply(uint8_t& data, unsigned long timeout_ms = 100) {
+        data = receiveBackwardFrame(timeout_ms);
+        return data != 0 ? DaliReply::VALID : DaliReply::NONE;
+    }
 
 public:
     virtual void resetBus() { }
@@ -358,10 +372,8 @@ DaliBusManager(DaliPort& port)
     }
 
     /// @brief Tell all devices in initialize mode to randomize their addresses.
-    void randomize() {
-        port.sendSpecialCommand(DaliSpecialCommand::RANDOMIZE, 0);
-        port.sendSpecialCommand(DaliSpecialCommand::RANDOMIZE, 0);
-    }
+    /// Blocks until the new addresses are guaranteed to be available (100 ms).
+    void randomize();
 
     /// @brief Test if the new randomized address is <= the address programmed in SEARCH[H,M,L].
     bool compareSearchAddress(uint32_t search_address) {
@@ -369,10 +381,18 @@ DaliBusManager(DaliPort& port)
         port.sendSpecialCommand(DaliSpecialCommand::SEARCH_ADDRM, (search_address >> 8) & 0xFF);  // Set SEARCHM
         port.sendSpecialCommand(DaliSpecialCommand::SEARCH_ADDRL, search_address & 0xFF);         // Set SEARCHL
 
-        port.sendSpecialCommand(DaliSpecialCommand::COMPARE, 0);
-
+        // Every matching device answers YES at the same time, so with several devices the
+        // reply is usually garbled: any bus activity means YES, only silence means NO.
+        // A reply can be missed, so NO must be confirmed.
         const unsigned long timeout_ms = 25;
-        return (port.receiveBackwardFrame(timeout_ms) == 0xFF);
+        for (uint8_t attempt = 0; attempt < 2; attempt++) {
+            port.sendSpecialCommand(DaliSpecialCommand::COMPARE, 0);
+            uint8_t data;
+            if (port.receiveReply(data, timeout_ms) != DaliReply::NONE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// @brief Exit the initialization mode.
@@ -383,14 +403,20 @@ DaliBusManager(DaliPort& port)
 
     bool programShortAddress(uint8_t addr) {
         addr = ((addr & 0x3F) << 1) | DALI_COMMAND;
-        port.sendSpecialCommand(DaliSpecialCommand::PROGRAM_SHORT_ADDRESS, addr);
+        for (uint8_t attempt = 0; attempt < 3; attempt++) {
+            port.sendSpecialCommand(DaliSpecialCommand::PROGRAM_SHORT_ADDRESS, addr);
 
-        port.sendSpecialCommand(DaliSpecialCommand::VERIFY_SHORT_ADDRESS, addr);
-        return (port.receiveBackwardFrame() == 0xFF);
+            port.sendSpecialCommand(DaliSpecialCommand::VERIFY_SHORT_ADDRESS, addr);
+            uint8_t data;
+            if (port.receiveReply(data) != DaliReply::NONE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void clearShortAddress() {
-        port.sendSpecialCommand(DaliSpecialCommand::PROGRAM_SHORT_ADDRESS, 0x7F);
+        port.sendSpecialCommand(DaliSpecialCommand::PROGRAM_SHORT_ADDRESS, 0xFF); // MASK (0x7F would be address 63)
     }
 
     /// @brief Automatically assign sequential short addresses to all devices on the DALI bus
@@ -402,15 +428,18 @@ DaliBusManager(DaliPort& port)
 
     void startAddressScan();
     bool findNextAddress(short_addr_t& short_addr, uint32_t& long_addr);
+    /// @brief True if the last device found by findNextAddress() is really several devices
+    /// sharing one random address. Call randomize() and search again to separate them.
+    bool isAddressClash() const { return _address_clash; }
     void withdrawCurrentDevice();
     void endAddressScan();
 
     bool isControlGearPresent(short_addr_t addr = ADDR_BROADCAST) {
-        return port.sendQueryCommand(addr, DaliCommand::QUERY_CONTROL_GEAR_PRESENT) != 0;
+        return queryYesNo(addr, DaliCommand::QUERY_CONTROL_GEAR_PRESENT);
     }
 
     bool isMissingShortAddress(short_addr_t addr = ADDR_BROADCAST) {
-        return port.sendQueryCommand(addr, DaliCommand::QUERY_MISSING_SHORT_ADDRESS) != 0;
+        return queryYesNo(addr, DaliCommand::QUERY_MISSING_SHORT_ADDRESS);
     }
 
     uint32_t queryAddress(short_addr_t short_addr) {
@@ -422,6 +451,21 @@ DaliBusManager(DaliPort& port)
     }
 
 private:
+    /// @brief YES/NO query: several devices may answer, so any activity is YES (see compareSearchAddress).
+    bool queryYesNo(short_addr_t addr, DaliCommand command) {
+        for (uint8_t attempt = 0; attempt < 2; attempt++) {
+            port.sendForwardFrame((addr << 1) | DALI_COMMAND, static_cast<uint8_t>(command));
+            uint8_t data;
+            if (port.receiveReply(data) != DaliReply::NONE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// @brief Binary search for the lowest random address still taking part in COMPARE.
+    bool searchLowestAddress(uint32_t& out_addr);
+
     /// @brief Tell the device matching the address in SEARCH[H,M,L] to ignore COMPARE from now on.
     void withdraw(uint32_t address) {
         port.sendSpecialCommand(DaliSpecialCommand::SEARCH_ADDRH, (address >> 16) & 0xFF);
@@ -433,6 +477,7 @@ private:
     DaliPort& port;
     bool _is_scanning = false;
     uint32_t _current_addr = 0;
+    bool _address_clash = false;
 };
 
 class DaliLamp {

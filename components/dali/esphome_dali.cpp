@@ -140,6 +140,18 @@ void DaliBusComponent::discover_devices_() {
         return;
     }
 
+    // Short addresses that must not be handed out to another device
+    bool in_use[ADDR_SHORT_MAX+1] = {false};
+
+    if (this->m_initialize_addresses == DaliInitMode::InitializeUnassigned) {
+        // The search returns devices in random order: without this, a new device could be
+        // given the address of an existing one that has not been found yet.
+        for (short_addr_t i = 0; i <= ADDR_SHORT_MAX; i++) {
+            in_use[i] = dali.bus_manager.isControlGearPresent(i);
+            esp_task_wdt_reset();
+        }
+    }
+
     if (this->m_initialize_addresses != DaliInitMode::DiscoverOnly) {
         if (this->m_initialize_addresses == DaliInitMode::InitializeAll) {
             DALI_LOGW("Reinitializing ALL DALI short addresses (factory-style reset)");
@@ -152,8 +164,6 @@ void DaliBusComponent::discover_devices_() {
 
         dali.bus_manager.randomize();
         dali.bus_manager.terminate();
-
-        delay(50);
     }
 
     DALI_LOGI("Begin device discovery...");
@@ -169,18 +179,34 @@ void DaliBusComponent::discover_devices_() {
     }
 
     uint8_t count = 0;
+    uint8_t clash_retries = 0;
     short_addr_t short_addr = 0xFF;
     uint32_t long_addr = 0;
     while (dali.bus_manager.findNextAddress(short_addr, long_addr)) {
-        count++;
-        this->m_discovery_devices_found = count;
         delay(1);
         esp_task_wdt_reset();
+
+        if (dali.bus_manager.isAddressClash()) {
+            // Programming now would give the same short address to all of them.
+            if (m_initialize_addresses != DaliInitMode::DiscoverOnly && clash_retries < 5) {
+                // Withdrawn devices stay withdrawn and short addresses are not affected.
+                clash_retries++;
+                DALI_LOGW("  Random address clash, randomizing again");
+                dali.bus_manager.randomize();
+            } else {
+                DALI_LOGE("  Cannot tell apart the devices at %.6" PRIx32 ", skipping them", long_addr);
+                dali.bus_manager.withdrawCurrentDevice();
+            }
+            continue;
+        }
+
+        count++;
+        this->m_discovery_devices_found = count;
 
         // Factory-style reset: ignore previous short addresses and reassign
         // every device to the next free slot (0,1,2…, skipping YAML-reserved).
         if (m_initialize_addresses == DaliInitMode::InitializeAll) {
-            short_addr_t new_addr = this->find_free_short_addr(is_discovered);
+            short_addr_t new_addr = this->find_free_short_addr(in_use);
             if (new_addr > ADDR_SHORT_MAX) {
                 DALI_LOGE("  No free short address available for %.6" PRIx32, long_addr);
                 dali.bus_manager.withdrawCurrentDevice();
@@ -191,6 +217,8 @@ void DaliBusComponent::discover_devices_() {
             } else {
                 DALI_LOGI("  Assigning short address %.2x to %.6" PRIx32, new_addr, long_addr);
             }
+            // Reserved even if verification fails: the device may have stored it anyway
+            in_use[new_addr] = true;
             if (!dali.bus_manager.programShortAddress(new_addr)) {
                 DALI_LOGE("  Could not program short address");
                 dali.bus_manager.withdrawCurrentDevice();
@@ -217,7 +245,7 @@ void DaliBusComponent::discover_devices_() {
                     duplicate_detected = true;
                 }
                 else {
-                    short_addr = this->find_free_short_addr(is_discovered);
+                    short_addr = this->find_free_short_addr(in_use);
                     if (short_addr > ADDR_SHORT_MAX) {
                         DALI_LOGE("  No free short address available");
                         dali.bus_manager.withdrawCurrentDevice();
@@ -225,6 +253,7 @@ void DaliBusComponent::discover_devices_() {
                     }
                     DALI_LOGD("  Duplicate short address detected, assigning a new address: %.2x", short_addr);
 
+                    in_use[short_addr] = true;
                     if (!dali.bus_manager.programShortAddress(short_addr)) {
                         DALI_LOGE("  Could not program short address");
                         dali.bus_manager.withdrawCurrentDevice();
@@ -236,6 +265,7 @@ void DaliBusComponent::discover_devices_() {
             }
             else {
                 is_discovered[short_addr] = true;
+                in_use[short_addr] = true;
             }
 
             dali.bus_manager.withdrawCurrentDevice();
@@ -260,7 +290,7 @@ void DaliBusComponent::discover_devices_() {
                 continue;
             }
             else {
-                short_addr = this->find_free_short_addr(is_discovered);
+                short_addr = this->find_free_short_addr(in_use);
                 if (short_addr > ADDR_SHORT_MAX) {
                     DALI_LOGE("  No free short address available for %.6" PRIx32, long_addr);
                     dali.bus_manager.withdrawCurrentDevice();
@@ -268,6 +298,7 @@ void DaliBusComponent::discover_devices_() {
                 }
                 DALI_LOGI("  Assigning short address: %.2x", short_addr);
 
+                in_use[short_addr] = true;
                 if (!dali.bus_manager.programShortAddress(short_addr)) {
                     DALI_LOGE("  Could not program short address");
                     dali.bus_manager.withdrawCurrentDevice();
@@ -461,6 +492,11 @@ void DaliBusComponent::sendForwardFrame(uint8_t address, uint8_t data) {
 
 uint8_t DaliBusComponent::receiveBackwardFrame(unsigned long timeout_ms) {
     uint8_t data = 0;
+    return (this->receiveReply(data, timeout_ms) == DaliReply::VALID) ? data : 0;
+}
+
+DaliReply DaliBusComponent::receiveReply(uint8_t& data, unsigned long timeout_ms) {
+    data = 0;
     uint8_t result = this->m_phy.receive_backward_ex(&data, timeout_ms);
 
     if (DEBUG_LOG_RXTX) {
@@ -472,7 +508,9 @@ uint8_t DaliBusComponent::receiveBackwardFrame(unsigned long timeout_ms) {
     }
 #endif
 
-    return (result == DALI_PHY_OK) ? data : 0;
+    if (result == DALI_PHY_OK)
+        return DaliReply::VALID;
+    return (result == DALI_PHY_RESULT_NO_REPLY) ? DaliReply::NONE : DaliReply::GARBLED;
 }
 
 #ifdef USE_DALI_DEBUG

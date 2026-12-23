@@ -83,46 +83,66 @@ void DaliBusManager::startAddressScan() {
     }
 }
 
-bool DaliBusManager::findNextAddress(short_addr_t& out_short_addr, uint32_t& out_long_addr) {
-    if (!this->_is_scanning) {
-        DALI_LOGE("Scan not started!");
-        return false;
-    }
+void DaliBusManager::randomize() {
+    port.sendSpecialCommand(DaliSpecialCommand::RANDOMIZE, 0);
+    port.sendSpecialCommand(DaliSpecialCommand::RANDOMIZE, 0);
+    // Devices may take up to 100 ms to generate the address (IEC 62386-102).
+    delayMilliseconds(150);
+}
 
+bool DaliBusManager::searchLowestAddress(uint32_t& out_addr) {
     uint32_t addr = 0x000000; // Start with the lowest address
-
-    // Shortcut: test if we are done
-    if (!compareSearchAddress(0xFFFFFF)) {
-        return false;
-    }
 
     for (uint32_t i = 0; i < 24; i++) {
         uint32_t bit = 1ul << (uint32_t)(23ul - i);
-        //uint32_t search_addr = addr | bit;
-        addr |= bit;
 
-        // True if actual address <= search_address
-        bool compare_result = compareSearchAddress(addr);
-        //DALI_LOGD("Test addr %.6x %.2x", addr, compare_result);
-        if (compare_result) {
-            addr &= ~bit; // Clear the bit
-        } else {
-            addr |= bit;  // Set the bit
+        // True if at least one actual address <= search address
+        if (!compareSearchAddress(addr | bit)) {
+            addr |= bit;
         }
     }
 
     if (addr == 0xFFFFFF || addr == 0x000000) {
-        return false; // No more devices found
+        return false; // Inconsistent replies
     }
 
     // Final step in the search, set last bit if no longer matching
     if (!compareSearchAddress(addr)) {
         addr++;
+        // Sanity check: Address should return true for comparison
+        if (!compareSearchAddress(addr)) {
+            return false;
+        }
     }
 
-    // Sanity check: Address should still return true for comparison
-    if (!compareSearchAddress(addr)) {
-        DALI_LOGE("ERROR: Address did not match?");
+    out_addr = addr;
+    return true;
+}
+
+bool DaliBusManager::findNextAddress(short_addr_t& out_short_addr, uint32_t& out_long_addr) {
+    this->_address_clash = false;
+
+    if (!this->_is_scanning) {
+        DALI_LOGE("Scan not started!");
+        return false;
+    }
+
+    // One corrupted reply must not end the whole scan while devices are still answering.
+    uint32_t addr = 0;
+    bool found = false;
+    for (uint8_t attempt = 0; attempt < 3 && !found; attempt++) {
+        // Shortcut: test if we are done
+        if (!compareSearchAddress(0xFFFFFF)) {
+            return false;
+        }
+        found = searchLowestAddress(addr);
+        if (!found) {
+            DALI_LOGW("Inconsistent COMPARE replies, restarting search");
+            delayMilliseconds(1); // Let other tasks run
+        }
+    }
+    if (!found) {
+        DALI_LOGE("ERROR: Devices still answer COMPARE but no address could be isolated");
         return false;
     }
 
@@ -130,17 +150,23 @@ bool DaliBusManager::findNextAddress(short_addr_t& out_short_addr, uint32_t& out
     // per the DALI spec order: binary search → PROGRAM_SHORT_ADDRESS → WITHDRAW.
     _current_addr = addr;
     out_long_addr = addr;
+    out_short_addr = 0xFF;
 
-    // QUERY_SHORT_ADDRESS reply format is 0AAAAAA1 (IEC 62386-102).
-    // 0x00 = timeout/no reply; 0xFF = MASK (no short address assigned).
-    port.sendSpecialCommand(DaliSpecialCommand::QUERY_SHORT_ADDRESS, 0);
-    uint8_t raw = port.receiveBackwardFrame();
-    if (raw == 0) {
+    // QUERY_SHORT_ADDRESS reply format is 0AAAAAA1 (IEC 62386-102); 0xFF = MASK (no short address assigned).
+    // Only one device should be selected here, so a reply that stays garbled means a random address clash.
+    uint8_t raw = 0;
+    DaliReply reply = DaliReply::NONE;
+    for (uint8_t attempt = 0; attempt < 3 && reply != DaliReply::VALID; attempt++) {
+        port.sendSpecialCommand(DaliSpecialCommand::QUERY_SHORT_ADDRESS, 0);
+        reply = port.receiveReply(raw);
+    }
+
+    if (reply == DaliReply::GARBLED) {
+        DALI_LOGW("Several devices share the random address %.6" PRIx32, addr);
+        this->_address_clash = true;
+    } else if (reply == DaliReply::NONE) {
         DALI_LOGW("Short address not found for %.6" PRIx32, addr);
-        out_short_addr = 0xFF;
-    } else if (raw == 0xFF) {
-        out_short_addr = 0xFF;
-    } else {
+    } else if (raw != 0xFF) {
         out_short_addr = static_cast<short_addr_t>(raw >> 1);
         if (out_short_addr > ADDR_SHORT_MAX) {
             DALI_LOGW("Invalid short address response 0x%.2x for %.6" PRIx32, raw, addr);

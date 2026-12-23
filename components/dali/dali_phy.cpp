@@ -315,7 +315,9 @@ uint8_t DaliPhy::receive_backward_ex(uint8_t *out_data, uint32_t timeout_ms) {
         return this->last_rx_result_;
     }
     if (this->milli() - rx_start_ms > rx_timeout_ms) {
-      this->last_rx_result_ = DALI_PHY_RESULT_NO_REPLY;
+      // A frame still in progress is not silence: staggered replies from several
+      // devices can overlap into something longer than a single frame.
+      this->last_rx_result_ = (rv == 1) ? DALI_PHY_RESULT_INVALID_REPLY : DALI_PHY_RESULT_NO_REPLY;
       if (out_data != nullptr)
         *out_data = 0;
       return this->last_rx_result_;

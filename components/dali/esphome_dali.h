@@ -174,6 +174,7 @@ public: // DaliPort
     void resetBus() override;
     void sendForwardFrame(uint8_t address, uint8_t data) override;
     uint8_t receiveBackwardFrame(unsigned long timeout_ms = 100) override;
+    DaliReply receiveReply(uint8_t& data, unsigned long timeout_ms = 100) override;
 
 private:
     void discover_devices_();

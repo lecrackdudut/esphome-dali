@@ -141,11 +141,12 @@ Short-address commissioning follows the IEC 62386-102 sequence when `initialize_
 
 Sequence for `unassigned` / `all`:
 
-1. INITIALISE (unassigned only, or all devices)
-2. RANDOMISE
-3. Binary search (SEARCHADDR + COMPARE)
-4. PROGRAM SHORT ADDRESS + VERIFY
-5. WITHDRAW (repeat until no devices respond)
+1. `unassigned` only: query short addresses 0-63, so that addresses already in use are never handed out
+2. INITIALISE (unassigned only, or all devices)
+3. RANDOMISE, then wait for the new random addresses (100 ms max)
+4. Binary search (SEARCHADDR + COMPARE). Several devices answer COMPARE at once, so a garbled reply counts as YES
+5. PROGRAM SHORT ADDRESS + VERIFY (RANDOMISE again if several devices share a random address)
+6. WITHDRAW (repeat until no devices respond)
 
 **Warning:** `initialize_addresses: all` rewrites every short address on the bus each boot. Use once to clean up a messy bus, then set `false` or `unassigned`.
 
